@@ -1,0 +1,793 @@
+widget "google calendar" {
+  size: 3x4
+  minSize: 2x2
+
+  meta { owl: 6; description: "Upcoming events from one or more Google calendars (or any iCal link). Tap for the full agenda, quick add (\"dentist friday at 3pm\") and settings: calendars, colors, days ahead"; version: "1.3.1"; license: "MIT"; category: "productivity" }
+  requires { pacman: ["python", "python-icalendar", "python-recurring-ical-events"] }
+
+  // Calendars are { name, url, color, on }, kept by the launcher, not in this file.
+  state cals = [] persist
+  state days = 14 persist
+  state showTasksInAgenda = true persist
+  state tab = "agenda"
+  state newName = ""
+  state newUrl = ""
+  state addErr = ""
+  state quick = ""
+  state quickMsg = ""
+  state quickN = 0
+  state quickOut = ""
+  state taskTitle = ""
+  state taskDue = ""
+  state taskAccount = ""
+  state taskMsg = ""
+  state taskAddN = 0
+  state taskAddOut = ""
+  state doneAccount = ""
+  state doneListId = ""
+  state doneTaskId = ""
+  state doneN = 0
+  state doneOut = ""
+  state hiddenTasks = []
+  state accAct = ""
+  state accName = ""
+  state accColor = 0
+  state accN = 0
+  state accOut = ""
+
+  source now = clock every 1m
+
+  let palette = [accent, blue, green, magenta, orange, cyan, yellow, red]
+  // One URL per calendar, in order, so events' `c` indexes `cals`; "-" skips a hidden one.
+  let urlList = join(cals.map(c => c.on && match(c.url ?? "", "^(https|webcal)://[^'\"`$\\\\\\s]+$") != null ? c.url : "-"), " ")
+
+  // Fetches every calendar's iCal feed, expands recurring events over the next `days`, and keeps
+  // the last good copy in ~/.cache/owl-gcal so the agenda still shows offline. Feeds come
+  // gzipped, and a feed whose events haven't changed reuses what was worked out from it last
+  // time, without parsing it or writing it to the cache again.
+  source ev = cmd("""
+    python3 -c 'import sys, textwrap; exec(textwrap.dedent(sys.argv[1]))' '
+      import sys, json, os, hashlib, urllib.request, zlib
+      from datetime import datetime, date, timedelta, timezone
+      import icalendar, recurring_ical_events
+      days = int(sys.argv[2]); urls = sys.argv[3].split()
+      now = datetime.now(timezone.utc).astimezone()
+      start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+      end = start + timedelta(days=days + 2)
+      cap = 64 * 1024 * 1024
+      cache = os.path.expanduser("~/.cache/owl-gcal"); os.makedirs(cache, exist_ok=True)
+      out = {"events": [], "errors": {}, "names": {}}
+      for i, url in enumerate(urls):
+          if url == "-": continue
+          if url.startswith("webcal://"): url = "https://" + url[9:]
+          path = os.path.join(cache, hashlib.sha1(url.encode()).hexdigest() + ".ics")
+          done = path[:-4] + ".json"
+          try:
+              memo = json.load(open(done))
+          except Exception:
+              memo = {}
+          fresh = True
+          try:
+              req = urllib.request.Request(url, headers={"User-Agent": "omalauncher-calendar", "Accept-Encoding": "gzip"})
+              resp = urllib.request.urlopen(req, timeout=20)
+              data = resp.read(cap + 1)
+              if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                  data = zlib.decompressobj(31).decompress(data, cap + 1)
+              if len(data) > cap: raise ValueError("feed over 64 MB")
+          except Exception as e:
+              msg = str(getattr(e, "code", "") or getattr(e, "reason", "") or e)[:80]
+              if not os.path.exists(path):
+                  out["errors"][i] = msg; continue
+              out["errors"][i] = "offline, cached (" + msg + ")"
+              data = open(path, "rb").read(); fresh = False
+          # Google stamps every event with the time of the download (DTSTAMP) and lists attendees
+          # in any order, so compare the lines without those.
+          lines = []
+          for l in data.splitlines():
+              if l[:1] == b" " and lines: lines[-1] += l[1:]
+              else: lines.append(l)
+          lines = sorted(l for l in lines if not l.startswith(b"DTSTAMP"))
+          key = hashlib.sha1(bytes([10]).join(lines) + str((start.isoformat(), days, i, str(now.tzinfo))).encode()).hexdigest()
+          del lines
+          if memo.get("k") == key and os.path.exists(path):
+              out["names"][i] = memo["n"]; out["events"] += memo["e"]; continue
+          try:
+              cal = icalendar.Calendar.from_ical(data)
+              if fresh: open(path, "wb").write(data)
+          except Exception as e:
+              if not fresh or not os.path.exists(path):
+                  out["errors"][i] = str(e)[:80]; continue
+              out["errors"][i] = "unreadable, cached (" + str(e)[:60] + ")"
+              cal = icalendar.Calendar.from_ical(open(path, "rb").read())
+          first = len(out["events"])
+          out["names"][i] = str(cal.get("X-WR-CALNAME", ""))
+          for ev in recurring_ical_events.of(cal).between(start, end):
+              s = ev.get("DTSTART").dt; e = ev.get("DTEND").dt if ev.get("DTEND") else None
+              item = {"t": str(ev.get("SUMMARY", "(no title)")), "l": str(ev.get("LOCATION", "")), "c": i}
+              if isinstance(s, datetime):
+                  if s.tzinfo is None: s = s.replace(tzinfo=now.tzinfo)
+                  if e is None or not isinstance(e, datetime): e = s
+                  elif e.tzinfo is None: e = e.replace(tzinfo=now.tzinfo)
+                  out["events"].append(dict(item, d=s.astimezone().date().isoformat(), s=int(s.timestamp()), e=int(e.timestamp()), a=False))
+              else:
+                  e = e if isinstance(e, date) and e > s else s + timedelta(days=1)
+                  d = s
+                  while d < e and d < end.date():
+                      if d >= start.date():
+                          out["events"].append(dict(item, d=d.isoformat(), a=True, s=0, e=0, n=(e - s).days))
+                      d += timedelta(days=1)
+          json.dump({"k": key, "n": out["names"][i], "e": out["events"][first:]}, open(done, "w"), ensure_ascii=False)
+      # Forget the copies of calendars that were removed or hidden.
+      keep = {hashlib.sha1(("https://" + u[9:] if u.startswith("webcal://") else u).encode()).hexdigest() + ".ics" for u in urls}
+      for f in os.listdir(cache):
+          if f.endswith((".ics", ".json")) and f[:-4] + ".ics" not in keep and f[:-5] + ".ics" not in keep: os.remove(os.path.join(cache, f))
+      out["events"].sort(key=lambda x: (x["d"], x["s"]))
+      print(json.dumps(out, ensure_ascii=False))
+    '
+  """ + " ${int(days)} ${sh(urlList)}") every 15m json timeout 60s status
+
+  source tasks = cmd("python3 /root/.config/owl-gtasks/gtasks.py list") every 5m json timeout 30s status
+
+  let data = ev.ok ? ev.out : null
+  let tdata = tasks != null && tasks.ok ? tasks.out : null
+  let tasksConfigured = tdata != null && (tdata.configured ?? false)
+  let tasksErr = tdata != null ? (tdata.error ?? "") : (tasks != null && !tasks.ok ? (tasks.err ?? "tasks error") : "")
+  let taskAccounts = tasksConfigured ? (tdata.accounts ?? []) : []
+  let multiTaskAcc = len(taskAccounts) > 1
+  let activeTaskAcc = taskAccount != "" && any(taskAccounts, a => a.name == taskAccount) ? taskAccount : (len(taskAccounts) > 0 ? taskAccounts[0].name : "")
+  let allTasks = (tasksConfigured ? (tdata.tasks ?? []) : [])
+    .filter(t => !contains(hiddenTasks, "${t.account ?? ""}|${t.listId}|${t.id}"))
+  let dayKeys = range(days + 1).map(k => fmtTime(now + k * 86400, "yyyy-MM-dd"))
+  let dayLabels = range(len(dayKeys)).map(k => k == 0 ? "сегодня" : k == 1 ? "завтра" : lower(fmtTime(now + k * 86400, "EEE d MMM")))
+  // Each calendar's shown name (yours, else the feed's own) and color.
+  let names = range(len(cals)).map(i => cals[i].name != "" ? cals[i].name : get(data.names ?? {}, str(i), "") != "" ? get(data.names, str(i)) : "календарь ${i + 1}")
+  let tints = cals.map(c => get(palette, c.color % len(palette), accent))
+  let upcomingEvents = (data.events ?? []).filter(e => indexOf(dayKeys, e.d) >= 0 && (e.a || e.e > now) && cals[e.c].on)
+    .map(e => {kind: "event", t: e.t, l: e.l, c: e.c, d: e.d, a: e.a, s: e.s, e: e.e, n: e.n,
+      cal: names[e.c], acc: "", tint: tints[e.c], when: e.a ? "весь день" : e.s <= now ? "сейчас" : fmtTime(e.s, "HH:mm"),
+      overdue: false, id: "", listId: "", origDue: "",
+      sortKey: "${e.d}|${e.a ? "2" : "3"}|${pad(e.s, 12, "0")}"})
+  let agendaTasks = showTasksInAgenda
+    ? allTasks.filter(t => t.due != "" && (t.overdue || indexOf(dayKeys, t.due) >= 0))
+        .map(t => {kind: "task", t: t.title, l: t.overdue ? "до ${t.due}" : "", c: -1,
+          d: t.overdue ? dayKeys[0] : t.due, a: true, s: 0, e: 0, n: 1,
+          cal: t.list, acc: t.account ?? "", tint: get(palette, (t.color ?? 5) % len(palette), cyan),
+          when: t.overdue ? "проср." : "задача",
+          overdue: t.overdue, id: t.id, listId: t.listId, origDue: t.due,
+          sortKey: "${t.overdue ? dayKeys[0] : t.due}|${t.overdue ? "0" : "1"}|${lower(t.title)}"})
+    : []
+  let upcoming = (upcomingEvents + agendaTasks).sortBy(x => x.sortKey)
+  // Events and tasks with a day heading before the first item of each day.
+  let lines = flatten(range(len(upcoming)).map(i =>
+    i == 0 || upcoming[i].d != upcoming[i - 1].d ? [{h: true, d: upcoming[i].d, label: dayLabels[indexOf(dayKeys, upcoming[i].d)]}, upcoming[i]] : [upcoming[i]]))
+  // As many lines as the tile has room for, without a day heading left at the bottom: each line is
+  // 19dp (16 + the gap) under the date row and the tile's padding (about 42dp together).
+  let tileLines = lines.take(tileHeight == null ? max(2, (rows ?? 4) * 3) : max(2, floor((tileHeight - 42) / 19)))
+  let tileFit = len(tileLines) > 0 && last(tileLines).h ? tileLines.take(len(tileLines) - 1) : tileLines
+  let todayCount = count(upcoming, e => e.d == dayKeys[0])
+  // Two columns wide there's no room for a time column, so each event gets its day and time
+  // under the title instead (m1n1m0th42's small layout, from #52).
+  let narrow = (cols ?? 3) < 3
+  let narrowFit = upcoming.take(tileHeight == null ? max(2, (rows ?? 2) * 2 - 1) : max(1, floor((tileHeight - 40) / 35)))
+  let errCount = len(keys(data.errors ?? {})) + (tasksErr != "" ? 1 : 0)
+
+  // Quick add, from m1n1m0th42's calendar widget (store PR #52, MIT): turns "dentist friday at 3pm"
+  // into Google Calendar's prefilled new-event page, which the user saves there. Nothing is written
+  // to the calendar from here and no Google login is needed. The count makes each answer new, so
+  // adding the same text twice still opens it.
+  on quickN {
+    quickOut = run("""
+    python3 -c 'import sys, textwrap; exec(textwrap.dedent(sys.argv[1]))' '
+      import sys, os, re
+      from datetime import datetime, date, time, timedelta
+      from urllib.parse import urlencode
+      text, nonce = sys.argv[2], sys.argv[3]
+      WEEKDAYS = {"monday": 0, "mon": 0, "tuesday": 1, "tues": 1, "tue": 1, "wednesday": 2, "wed": 2,
+                  "thursday": 3, "thurs": 3, "thur": 3, "thu": 3, "friday": 4, "fri": 4,
+                  "saturday": 5, "sat": 5, "sunday": 6, "sun": 6}
+      DAY = r"today|tomorrow|tonight|noon|midnight|" + "|".join(sorted(WEEKDAYS, key=len, reverse=True))
+      # Where the time part starts: a day word (with "next"), a date, or a time that cannot be part of
+      # a title, so "Wedding" is not Wednesday and "Q4 review" keeps its 4.
+      WHEN = re.compile(r"(?i)\b(?:next\s+)?(?:" + DAY + r")\b|\b\d{4}-\d{2}-\d{2}\b|\bat\s+\d{1,2}(?::\d{2})?\b"
+                        r"|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\b\d{1,2}:\d{2}\b")
+      RANGE = re.compile(r"(?i)\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*[-–]\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b")
+      CLOCK = re.compile(r"(?i)(?<![\d:])(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?![\d:])")
+      DURATION = re.compile(r"(?i)\bfor\s+(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|m|min|mins|minute|minutes)\b")
+
+      def clock(hour, minute, ampm):
+          hour, minute = int(hour), int(minute or 0)
+          if ampm:
+              if not 1 <= hour <= 12: raise ValueError("that time looks wrong")
+              hour = hour % 12 + (12 if ampm.lower() == "pm" else 0)
+          if not (0 <= hour <= 23 and 0 <= minute <= 59): raise ValueError("that time looks wrong")
+          return time(hour, minute)
+
+      def when_of(source, now):
+          low = source.lower()
+          day = None
+          if re.search(r"\btomorrow\b", low): day = now.date() + timedelta(days=1)
+          elif re.search(r"\b(?:today|tonight)\b", low): day = now.date()
+          else:
+              found = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", source)
+              if found:
+                  try: day = date(int(found.group(1)), int(found.group(2)), int(found.group(3)))
+                  except ValueError: raise ValueError("there is no such date")
+              else:
+                  for name in sorted(WEEKDAYS, key=len, reverse=True):
+                      found = re.search(r"\b(next\s+)?" + name + r"\b", low)
+                      if found:
+                          delta = (WEEKDAYS[name] - now.weekday()) % 7
+                          # "next monday" said on a Monday means the one in a week.
+                          day = now.date() + timedelta(days=delta or (7 if found.group(1) else 0))
+                          break
+          scrub = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", source)
+          duration = None
+          found = DURATION.search(scrub)
+          if found:
+              amount = float(found.group(1))
+              duration = timedelta(hours=amount) if found.group(2).lower().startswith("h") else timedelta(minutes=amount)
+              scrub = scrub[:found.start()] + " " + scrub[found.end():]
+          clocks = []
+          if re.search(r"\bnoon\b", low): clocks = [time(12, 0)]
+          elif re.search(r"\bmidnight\b", low): clocks = [time(0, 0)]
+          else:
+              found = RANGE.search(scrub)
+              if found:
+                  clocks = [clock(found.group(1), found.group(2), found.group(3) or found.group(6)),
+                            clock(found.group(4), found.group(5), found.group(6) or found.group(3))]
+              else:
+                  for m in CLOCK.finditer(scrub):
+                      # A bare number counts only after "at": "at 3", not the 2 in "2 people".
+                      if m.group(2) is None and m.group(3) is None and not scrub[:m.start()].rstrip().lower().endswith("at"):
+                          continue
+                      clocks.append(clock(m.group(1), m.group(2), m.group(3)))
+                      if len(clocks) == 2: break
+          if day is None:
+              if not clocks: raise ValueError("add a day or a time, like lunch tomorrow at 1pm")
+              day = now.date()
+          if not clocks and re.search(r"\btonight\b", low):
+              clocks, duration = [time(19, 0)], duration or timedelta(hours=2)
+          if not clocks:
+              return day, day + timedelta(days=1), True
+          start = datetime.combine(day, clocks[0])
+          if len(clocks) == 2:
+              end = datetime.combine(day, clocks[1])
+              if end <= start: end += timedelta(days=1)
+          else:
+              end = start + (duration or timedelta(hours=1))
+          return start, end, False
+
+      try:
+          raw = " ".join(text.split())
+          if not raw: raise ValueError("type an event, like lunch tomorrow at 1pm")
+          if " @ " in raw:
+              title, when = raw.split(" @ ", 1)
+          else:
+              found = WHEN.search(raw)
+              if not found: raise ValueError("add a day or a time, like lunch tomorrow at 1pm")
+              title, when = raw[:found.start()], raw[found.start():]
+          title = re.sub(r"(?i)(?:\s+(?:on|at|this|from))+\s*$", "", title.strip(" -–,@")).strip(" -–,@")
+          if not title: raise ValueError("put the title first, like lunch tomorrow at 1pm")
+          start, end, all_day = when_of(when, datetime.now())
+          fmt = "%Y%m%d" if all_day else "%Y%m%dT%H%M%S"
+          query = {"action": "TEMPLATE", "text": title, "dates": start.strftime(fmt) + "/" + end.strftime(fmt)}
+          if os.environ.get("TZ"): query["ctz"] = os.environ["TZ"]
+          print("OK", nonce, "https://calendar.google.com/calendar/render?" + urlencode(query))
+      except ValueError as e:
+          print("ERR", nonce, e)
+    '
+    """ + " ${sh(quick)} ${int(quickN)}")
+  }
+  on quickOut {
+    quickMsg = words(value)[0] == "OK" ? "" : words(value)[0] == "ERR" ? join(drop(words(value), 2), " ") : "something went wrong"
+    url(words(value)[0] == "OK" ? words(value)[2] : null)
+    quick = words(value)[0] == "OK" ? "" : quick
+  }
+
+  on doneN {
+    doneOut = run("out=$(python3 /root/.config/owl-gtasks/gtasks.py complete ${sh(doneAccount)} ${sh(doneListId)} ${sh(doneTaskId)}); echo \"${int(doneN)} $out\"")
+  }
+  on doneOut {
+    taskMsg = words(value)[1] == "OK" ? "" : join(drop(words(value), 2), " ")
+    hiddenTasks = words(value)[1] == "OK" ? hiddenTasks : []
+    refresh()
+  }
+
+  on taskAddN {
+    taskAddOut = run("out=$(python3 /root/.config/owl-gtasks/gtasks.py add ${sh(taskTitle)} ${sh(taskDue)} ${sh(activeTaskAcc)}); echo \"${int(taskAddN)} $out\"")
+  }
+  on taskAddOut {
+    taskMsg = words(value)[1] == "OK" ? "" : join(drop(words(value), 2), " ")
+    taskTitle = words(value)[1] == "OK" ? "" : taskTitle
+    taskDue = words(value)[1] == "OK" ? "" : taskDue
+    refresh()
+  }
+
+  on accN {
+    accOut = run(accAct == "color"
+      ? "out=$(python3 /root/.config/owl-gtasks/gtasks.py color ${sh(accName)} ${int(accColor)}); echo \"${int(accN)} $out\""
+      : "out=$(python3 /root/.config/owl-gtasks/gtasks.py remove ${sh(accName)}); echo \"${int(accN)} $out\"")
+  }
+  on accOut {
+    taskMsg = words(value)[1] == "OK" ? "" : join(drop(words(value), 2), " ")
+    refresh()
+  }
+
+  onTap: screen()
+
+  component Dot(tint, sz = 10) {
+    Spacer { width: sz; height: sz; radius: sz / 2; background: tint }
+  }
+
+  component Tab(label, name) {
+    Button { text: label; color: tab == name ? accent : muted; onTap: tab = name }
+  }
+
+  // ---------- tile ----------
+  Column {
+    gap: 3
+    Row {
+      gap: 6
+      align: center
+      Text { text: lower(fmtTime(now, "EEE d")); style: label; color: accent; weight: 1; maxLines: 1 }
+      Text {
+        text: len(cals) == 0 && !tasksConfigured ? "" : ev == null && tasks == null ? "…" : (ev != null && !ev.ok) ? "ошибка" : errCount > 0 ? "!" : todayCount == 0 ? "свободно" : "${todayCount} сегодня"
+        style: small
+        color: (ev != null && !ev.ok) || errCount > 0 ? red : muted
+        width: 90
+        align: end
+      }
+    }
+    if len(cals) == 0 && !tasksConfigured {
+      Spacer { weight: 1 }
+      Text { text: "нет календарей"; style: body; align: center }
+      Text { text: "нажмите, чтобы добавить"; style: small; color: muted; align: center }
+      Spacer { weight: 1 }
+    } else if (data != null || tasksConfigured) && len(upcoming) == 0 {
+      Spacer { weight: 1 }
+      Text { text: "на ближайшие ${days} дн. ничего нет"; style: small; color: muted; align: center }
+      Spacer { weight: 1 }
+    } else if narrow {
+      Column {
+        gap: 5
+        weight: 1
+        clip: true
+        for l in narrowFit {
+          Row {
+            gap: 6
+            align: center
+            Spacer { width: 3; height: 30; radius: 2; background: l.tint }
+            if l.kind == "task" {
+              Box {
+                width: 24
+                height: 28
+                align: center
+                onTap: {
+                  hiddenTasks = hiddenTasks + ["${l.acc}|${l.listId}|${l.id}"]
+                  doneAccount = l.acc
+                  doneListId = l.listId
+                  doneTaskId = l.id
+                  doneN = doneN + 1
+                }
+                Text { text: "☐"; style: body; color: l.tint; align: center }
+              }
+            }
+            Column {
+              gap: 0
+              weight: 1
+              Text { text: l.t; style: small; color: foreground; maxLines: 1 }
+              Text {
+                text: l.kind == "task"
+                  ? (l.overdue ? "проср. · ${l.origDue}" : (l.d == dayKeys[0] ? "сегодня" : l.d == dayKeys[1] ? "завтра" : lower(fmtTime(now + indexOf(dayKeys, l.d) * 86400, "EEE d"))) + " · задача")
+                  : (l.d == dayKeys[0] ? "сегодня" : l.d == dayKeys[1] ? "завтра" : lower(fmtTime(l.a ? now + indexOf(dayKeys, l.d) * 86400 : l.s, "EEE d"))) + (l.a ? "" : " · " + l.when)
+                style: small
+                fontSize: 11
+                color: l.overdue ? red : l.when == "сейчас" ? accent : muted
+                maxLines: 1
+              }
+            }
+          }
+        }
+      }
+    } else {
+      Column {
+        gap: 3
+        weight: 1
+        clip: true
+        for l in tileFit {
+          if l.h {
+            Text { text: l.label; style: label; color: l.d == dayKeys[0] ? foreground : muted; padding: [0, 3, 0, 0]; maxLines: 1 }
+          } else {
+            Row {
+              gap: 6
+              align: center
+              Spacer { width: 3; height: 18; radius: 2; background: l.tint }
+              // All-day events go without a time; tasks have a tappable checkbox right on the tile.
+              if l.kind == "task" {
+                Box {
+                  width: 22
+                  height: 20
+                  align: center
+                  onTap: {
+                    hiddenTasks = hiddenTasks + ["${l.acc}|${l.listId}|${l.id}"]
+                    doneAccount = l.acc
+                    doneListId = l.listId
+                    doneTaskId = l.id
+                    doneN = doneN + 1
+                  }
+                  Text { text: "☐"; style: body; color: l.tint; align: center }
+                }
+              } else if !l.a {
+                Text { text: l.when; style: small; color: l.when == "сейчас" ? accent : muted; width: 46; maxLines: 1 }
+              }
+              Text { text: l.t; style: small; color: foreground; weight: 1; maxLines: 1 }
+              if l.kind == "task" && l.overdue {
+                Text { text: "проср."; style: small; fontSize: 10; color: red; width: 42; align: end; maxLines: 1 }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---------- full screen ----------
+  screen {
+    title: "календарь"
+    Column {
+      gap: 10
+      padding: 4
+      Row {
+        gap: 6
+        Tab { label: "план"; name: "agenda" }
+        Tab { label: tasksConfigured && len(allTasks) > 0 ? "задачи (${len(allTasks)})" : "задачи"; name: "tasks" }
+        Tab { label: "+"; name: "add" }
+        Tab { label: "настр."; name: "settings" }
+        Spacer { weight: 1 }
+        Button { text: "↻"; onTap: { hiddenTasks = []; refresh() } }
+      }
+
+      if tab == "agenda" {
+        Column {
+          gap: 6
+          weight: 1
+          scroll: true
+          if len(cals) == 0 && !tasksConfigured {
+            Text { text: "Календарей пока нет. Добавьте в настройках."; style: body; color: muted }
+            Button { text: "открыть настройки"; onTap: tab = "settings" }
+          } else if ev != null && !ev.ok {
+            Text { text: "не удалось загрузить календари"; style: body; color: red }
+            Text { text: ev.err ?? ""; style: small; color: muted; font: mono; maxLines: 8 }
+          } else if data == null && !tasksConfigured {
+            Text { text: "загрузка…"; style: body; color: muted }
+          } else if len(upcoming) == 0 {
+            Text { text: "На ближайшие ${days} дн. ничего нет."; style: body; color: muted }
+          }
+          if taskMsg != "" {
+            Text { text: taskMsg; style: small; color: red }
+          }
+          for l in lines {
+            if l.h {
+              Text { text: l.label; style: title; fontSize: 18; color: l.d == dayKeys[0] ? accent : foreground; padding: [0, 10, 0, 0] }
+            } else if l.kind == "task" {
+              Row {
+                gap: 10
+                align: center
+                padding: [10, 8]
+                border: 1
+                borderColor: alpha(l.tint, 0.45)
+                background: alpha(l.tint, l.overdue ? 0.14 : 0.06)
+                Button {
+                  text: "☐"
+                  color: l.tint
+                  onTap: {
+                    hiddenTasks = hiddenTasks + ["${l.acc}|${l.listId}|${l.id}"]
+                    doneAccount = l.acc
+                    doneListId = l.listId
+                    doneTaskId = l.id
+                    doneN = doneN + 1
+                  }
+                }
+                Column {
+                  gap: 1
+                  width: 78
+                  Text { text: l.when; style: small; color: l.overdue ? red : l.tint; maxLines: 1 }
+                  if l.overdue {
+                    Text { text: l.origDue; style: small; fontSize: 11; color: muted; maxLines: 1 }
+                  }
+                }
+                Column {
+                  gap: 1
+                  weight: 1
+                  Text { text: l.t; style: body; color: foreground; maxLines: 2 }
+                  Text { text: multiTaskAcc && l.acc != "" ? "${l.acc} · ${l.cal}" : l.cal; style: small; color: muted; maxLines: 1 }
+                }
+              }
+            } else {
+              Row {
+                gap: 10
+                padding: [10, 8]
+                border: 1
+                borderColor: alpha(l.tint, 0.4)
+                background: alpha(l.tint, l.s <= now && !l.a ? 0.18 : 0.06)
+                Spacer { width: 4; height: 40; radius: 2; background: l.tint }
+                Column {
+                  gap: 1
+                  width: 96
+                  Text { text: l.when; style: body; color: l.when == "сейчас" ? accent : foreground; maxLines: 1 }
+                  Text {
+                    text: l.a ? (l.n > 1 ? "${l.n} дн." : "") : "–" + fmtTime(l.e, "HH:mm")
+                    style: small
+                    color: muted
+                    maxLines: 1
+                  }
+                }
+                Column {
+                  gap: 1
+                  weight: 1
+                  Text { text: l.t; style: body; maxLines: 2 }
+                  Text { text: l.l != "" ? "${l.cal} · ${l.l}" : l.cal; style: small; color: muted; maxLines: 1 }
+                }
+              }
+            }
+          }
+        }
+      } else if tab == "tasks" {
+        Column {
+          gap: 8
+          weight: 1
+          scroll: true
+          if !tasksConfigured {
+            Text { text: "Google Tasks не подключён"; style: body; color: foreground }
+            Text {
+              text: "Выполните в терминале:\npython3 ~/.config/owl-gtasks/gtasks.py auth <имя> /путь/к/client_secret.json"
+              style: small
+              color: muted
+              font: mono
+            }
+            Button { text: "подключить в терминале"; onTap: terminal("python3 /root/.config/owl-gtasks/gtasks.py auth") }
+          } else {
+            Text { text: "новая задача"; style: label; color: accent }
+            if multiTaskAcc {
+              Flow {
+                gap: 6
+                for a in taskAccounts {
+                  let atint = get(palette, (a.color ?? 5) % len(palette), cyan)
+                  Button {
+                    text: a.name
+                    color: activeTaskAcc == a.name ? atint : muted
+                    onTap: taskAccount = a.name
+                  }
+                }
+              }
+            }
+            Input {
+              text: taskTitle
+              placeholder: "название задачи"
+              onChange: { taskTitle = value; taskMsg = "" }
+              onSubmit: taskAddN = taskAddN + 1
+            }
+            Row {
+              gap: 8
+              Input {
+                text: taskDue
+                placeholder: "срок: сегодня, завтра, ГГГГ-ММ-ДД"
+                weight: 1
+                onChange: { taskDue = value; taskMsg = "" }
+                onSubmit: taskAddN = taskAddN + 1
+              }
+              Button { text: "добавить"; color: accent; onTap: taskAddN = taskAddN + 1 }
+            }
+            if taskMsg != "" {
+              Text { text: taskMsg; style: small; color: red }
+            }
+            if tasksErr != "" {
+              Text { text: tasksErr; style: small; color: startsWith(tasksErr, "offline") ? yellow : red }
+            }
+            Spacer { height: 4 }
+            if len(allTasks) == 0 {
+              Text { text: "Открытых задач нет."; style: body; color: muted }
+            }
+            for t in allTasks {
+              let ttint = get(palette, (t.color ?? 5) % len(palette), cyan)
+              Row {
+                gap: 10
+                align: center
+                padding: [10, 8]
+                border: 1
+                borderColor: alpha(ttint, 0.45)
+                background: alpha(ttint, t.overdue ? 0.14 : 0.06)
+                Button {
+                  text: "☐"
+                  color: ttint
+                  onTap: {
+                    hiddenTasks = hiddenTasks + ["${t.account ?? ""}|${t.listId}|${t.id}"]
+                    doneAccount = t.account ?? ""
+                    doneListId = t.listId
+                    doneTaskId = t.id
+                    doneN = doneN + 1
+                  }
+                }
+                Column {
+                  gap: 1
+                  weight: 1
+                  Text { text: t.title; style: body; color: foreground; maxLines: 2 }
+                  Text {
+                    text: (multiTaskAcc && (t.account ?? "") != "" ? "${t.account} · ${t.list}" : t.list) + (t.due != "" ? " · ${t.overdue ? "проср. " : ""}${t.due}" : " · без даты")
+                    style: small
+                    color: t.overdue ? red : muted
+                    maxLines: 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if tab == "add" {
+        Column {
+          gap: 10
+          weight: 1
+          scroll: true
+          Text { text: "быстрое добавление события"; style: label; color: accent }
+          Input {
+            text: quick
+            placeholder: "обед tomorrow at 13:00"
+            onChange: { quick = value; quickMsg = "" }
+            onSubmit: quickN = quickN + 1
+          }
+          Button { text: "открыть в Google Календаре"; onTap: quickN = quickN + 1 }
+          if quickMsg != "" {
+            Text { text: quickMsg; style: small; color: red }
+          }
+          Text {
+            text: "Сначала название, затем день и время (на английском): \"стоматолог friday at 15:00\", \"созвон next monday at 10:15\", \"обед tomorrow 13:00-14:00\", \"зал today at 18:00 for 90 min\". Без времени создастся событие на весь день. Откроется Google Календарь с заполненной формой — сохраните событие там, и оно появится здесь при следующем обновлении."
+            style: small
+            color: muted
+          }
+        }
+      } else {
+        Column {
+          gap: 10
+          weight: 1
+          scroll: true
+
+          Text { text: "google задачи"; style: label; color: accent }
+          if !tasksConfigured {
+            Row {
+              gap: 10
+              align: center
+              padding: [10, 8]
+              border: 1
+              borderColor: alpha(muted, 0.3)
+              Column {
+                gap: 1
+                weight: 1
+                Text { text: "Не подключён"; style: body; maxLines: 1 }
+                Text { text: "Запустите gtasks.py auth в терминале"; style: small; color: muted; maxLines: 2 }
+              }
+              Button { text: "подключить"; color: accent; onTap: terminal("python3 /root/.config/owl-gtasks/gtasks.py auth") }
+            }
+          } else {
+            for a in taskAccounts {
+              let atint = get(palette, (a.color ?? 5) % len(palette), cyan)
+              Row {
+                gap: 10
+                align: center
+                padding: [10, 8]
+                border: 1
+                borderColor: alpha(muted, 0.3)
+                Box {
+                  size: 36
+                  align: center
+                  onTap: { accAct = "color"; accName = a.name; accColor = ((a.color ?? 5) + 1) % len(palette); accN = accN + 1 }
+                  Dot { tint: atint; sz: 18 }
+                }
+                Column {
+                  gap: 1
+                  weight: 1
+                  Text { text: a.name; style: body; maxLines: 1 }
+                  Text {
+                    text: (a.error ?? "") != "" ? a.error : "открытых задач: ${a.count ?? 0}"
+                    style: small
+                    color: (a.error ?? "") != "" ? (startsWith(a.error, "offline") ? yellow : red) : muted
+                    maxLines: 2
+                  }
+                }
+                Button {
+                  text: "✕"
+                  color: red
+                  onTap: { accAct = "remove"; accName = a.name; accN = accN + 1 }
+                }
+              }
+            }
+            Row {
+              gap: 8
+              Button {
+                text: showTasksInAgenda ? "в плане: вкл" : "в плане: выкл"
+                color: showTasksInAgenda ? accent : muted
+                onTap: showTasksInAgenda = !showTasksInAgenda
+              }
+              Button {
+                text: "+ аккаунт"
+                color: accent
+                onTap: terminal("python3 /root/.config/owl-gtasks/gtasks.py auth")
+              }
+            }
+          }
+
+          Spacer { height: 6 }
+          Text { text: "календари"; style: label; color: accent }
+          if len(cals) == 0 {
+            Text { text: "Пока нет: добавьте первый календарь ниже."; style: small; color: muted }
+          }
+          for c, i in cals {
+            let err = get(data.errors ?? {}, str(i), "")
+            let n = count(upcomingEvents, e => e.c == i)
+            Row {
+              gap: 10
+              align: center
+              padding: [10, 8]
+              border: 1
+              borderColor: alpha(muted, 0.3)
+              // Tap the dot to cycle its color.
+              Box {
+                size: 36
+                align: center
+                onTap: cals = range(len(cals)).map(j => j == i ? {name: c.name, url: c.url, on: c.on, color: (c.color + 1) % len(palette)} : cals[j])
+                Dot { tint: c.on ? tints[i] : alpha(muted, 0.5); sz: 18 }
+              }
+              Column {
+                gap: 1
+                weight: 1
+                Text { text: names[i]; style: body; color: c.on ? foreground : muted; maxLines: 1 }
+                Text {
+                  text: !c.on ? "скрыт" : err != "" ? err : data == null ? "…" : "событий за ${days} дн.: ${n}"
+                  style: small
+                  color: c.on && err != "" ? (startsWith(err, "offline") ? yellow : red) : muted
+                  maxLines: 2
+                }
+              }
+              Button {
+                text: c.on ? "скрыть" : "показать"
+                onTap: { cals = range(len(cals)).map(j => j == i ? {name: c.name, url: c.url, color: c.color, on: !c.on} : cals[j]); refresh() }
+              }
+              Button { text: "✕"; color: red; onTap: { cals = cals.take(i) + cals.drop(i + 1); refresh() } }
+            }
+          }
+
+          Spacer { height: 6 }
+          Text { text: "добавить календарь"; style: label; color: accent }
+          Input { text: newName; placeholder: "название (необязательно)"; onChange: newName = value }
+          Input { text: newUrl; placeholder: "секретный адрес в формате iCal"; onChange: { newUrl = trim(value); addErr = "" } }
+          if addErr != "" {
+            Text { text: addErr; style: small; color: red }
+          }
+          Button {
+            text: "добавить календарь"
+            onTap: {
+              addErr = match(newUrl, "^(https|webcal)://[^'\"`$\\\\\\s]+$") == null ? "Вставьте ссылку, начинающуюся с https:// (или webcal://), без пробелов и кавычек." : any(cals, c => c.url == newUrl) ? "Этот календарь уже добавлен." : ""
+              cals = addErr != "" ? cals : cals + [{name: trim(newName), url: newUrl, color: len(cals) % len(palette), on: true}]
+              newName = addErr != "" ? newName : ""
+              newUrl = addErr != "" ? newUrl : ""
+              refresh()
+            }
+          }
+          Text {
+            text: "В Google Календаре в браузере: Настройки → выберите календарь в «Настройки моих календарей» → Интеграция календаря → скопируйте «Секретный адрес в формате iCal» (заканчивается на basic.ics). Изменения в Google могут появляться в этой ссылке с задержкой до нескольких часов."
+            style: small
+            color: muted
+          }
+
+          Spacer { height: 6 }
+          Text { text: "на сколько дней вперёд"; style: label; color: accent }
+          Row {
+            gap: 8
+            for d in [3, 7, 14, 30] {
+              Button { text: "${d}"; color: days == d ? accent : muted; onTap: days = d }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+# Secrets & tokens (never commit!)
+client_secret*.json
+accounts.json
+token.json
+*.bak
+
+# Python / cache
+__pycache__/
+*.pyc
+.cache/
