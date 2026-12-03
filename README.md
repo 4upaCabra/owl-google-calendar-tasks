@@ -1,6 +1,6 @@
 # Google Calendar + Google Tasks для omalauncher
 
-Виджет для [omalauncher](https://github.com/SimonSchubert/omalauncher) на базе `market-cipriandrei10-google-calendar.owl`, дополненный поддержкой **Google Tasks** (мультиаккаунт, цвета по аккаунтам, отметка выполнения, создание задач, офлайн-кеш) и переведённый на русский язык.
+Виджет для [omalauncher](https://github.com/SimonSchubert/omalauncher) на базе `market-cipriandrei10-google-calendar.owl`, дополненный поддержкой **Google Tasks** (мультиаккаунт, цвета по аккаунтам, сортировка по списку/аккаунту/сроку, мультифильтр по аккаунтам и спискам, отметка выполнения, создание задач, офлайн-кеш) и переведённый на русский язык.
 
 ## Состав
 - `market-cipriandrei10-google-calendar.owl` — виджет (плитка + полноэкранный режим: `план`, `задачи`, `+`, `настр.`)

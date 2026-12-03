@@ -9,6 +9,9 @@ widget "google calendar" {
   state cals = [] persist
   state days = 14 persist
   state showTasksInAgenda = true persist
+  state taskSort = "list" persist
+  state filterAccs = [] persist
+  state filterLists = [] persist
   state tab = "agenda"
   state newName = ""
   state newUrl = ""
@@ -135,8 +138,30 @@ widget "google calendar" {
   let taskAccounts = tasksConfigured ? (tdata.accounts ?? []) : []
   let multiTaskAcc = len(taskAccounts) > 1
   let activeTaskAcc = taskAccount != "" && any(taskAccounts, a => a.name == taskAccount) ? taskAccount : (len(taskAccounts) > 0 ? taskAccounts[0].name : "")
-  let allTasks = (tasksConfigured ? (tdata.tasks ?? []) : [])
+  let rawTasks = (tasksConfigured ? (tdata.tasks ?? []) : [])
     .filter(t => !contains(hiddenTasks, "${t.account ?? ""}|${t.listId}|${t.id}"))
+  let activeFilterAccs = filterAccs.filter(x => any(taskAccounts, a => a.name == x))
+  let accScopedTasks = len(activeFilterAccs) > 0 ? rawTasks.filter(t => contains(activeFilterAccs, t.account ?? "")) : rawTasks
+  let taskLists = unique(accScopedTasks.map(t => t.list)).sortBy(x => lower(x))
+  let activeFilterLists = filterLists.filter(x => contains(taskLists, x))
+  let allTasks = len(activeFilterLists) > 0 ? accScopedTasks.filter(t => contains(activeFilterLists, t.list)) : accScopedTasks
+  let hasTaskFilter = len(activeFilterAccs) > 0 || len(activeFilterLists) > 0
+  let sortedTasks = taskSort == "list"
+    ? allTasks.sortBy(t => "${lower(t.list)}|${lower(t.account ?? "")}|${t.due != "" ? "0" : "1"}|${t.due != "" ? t.due : "9999-99-99"}|${lower(t.title)}")
+    : taskSort == "account"
+      ? allTasks.sortBy(t => "${lower(t.account ?? "")}|${lower(t.list)}|${t.due != "" ? "0" : "1"}|${t.due != "" ? t.due : "9999-99-99"}|${lower(t.title)}")
+      : allTasks.sortBy(t => "${t.due != "" ? "0" : "1"}|${t.due != "" ? t.due : "9999-99-99"}|${lower(t.title)}")
+  let taskLines = taskSort == "due"
+    ? sortedTasks.map(t => {h: false, t: t})
+    : taskSort == "account"
+      ? flatten(range(len(sortedTasks)).map(i =>
+          i == 0 || (sortedTasks[i].account ?? "") != (sortedTasks[i - 1].account ?? "")
+            ? [{h: true, label: (sortedTasks[i].account ?? "") != "" ? sortedTasks[i].account : "без аккаунта", tint: get(palette, (sortedTasks[i].color ?? 5) % len(palette), cyan)}, {h: false, t: sortedTasks[i]}]
+            : [{h: false, t: sortedTasks[i]}]))
+      : flatten(range(len(sortedTasks)).map(i =>
+          i == 0 || sortedTasks[i].list != sortedTasks[i - 1].list || (sortedTasks[i].account ?? "") != (sortedTasks[i - 1].account ?? "")
+            ? [{h: true, label: multiTaskAcc && (sortedTasks[i].account ?? "") != "" ? "${sortedTasks[i].list} · ${sortedTasks[i].account}" : sortedTasks[i].list, tint: get(palette, (sortedTasks[i].color ?? 5) % len(palette), cyan)}, {h: false, t: sortedTasks[i]}]
+            : [{h: false, t: sortedTasks[i]}]))
   let dayKeys = range(days + 1).map(k => fmtTime(now + k * 86400, "yyyy-MM-dd"))
   let dayLabels = range(len(dayKeys)).map(k => k == 0 ? "сегодня" : k == 1 ? "завтра" : lower(fmtTime(now + k * 86400, "EEE d MMM")))
   // Each calendar's shown name (yours, else the feed's own) and color.
@@ -154,7 +179,7 @@ widget "google calendar" {
           cal: t.list, acc: t.account ?? "", tint: get(palette, (t.color ?? 5) % len(palette), cyan),
           when: t.overdue ? "проср." : "задача",
           overdue: t.overdue, id: t.id, listId: t.listId, origDue: t.due,
-          sortKey: "${t.overdue ? dayKeys[0] : t.due}|${t.overdue ? "0" : "1"}|${lower(t.title)}"})
+          sortKey: "${t.overdue ? dayKeys[0] : t.due}|${t.overdue ? "0" : "1"}|${taskSort == "list" ? lower(t.list) + "|" + lower(t.account ?? "") : taskSort == "account" ? lower(t.account ?? "") + "|" + lower(t.list) : ""}|${lower(t.title)}"})
     : []
   let upcoming = (upcomingEvents + agendaTasks).sortBy(x => x.sortKey)
   // Events and tasks with a day heading before the first item of each day.
@@ -466,6 +491,24 @@ widget "google calendar" {
           if taskMsg != "" {
             Text { text: taskMsg; style: small; color: red }
           }
+          if hasTaskFilter {
+            Row {
+              gap: 6
+              align: center
+              Text {
+                text: "фильтр задач: " + join(
+                  (len(activeFilterAccs) > 0 ? [join(activeFilterAccs, ", ")] : []) +
+                  (len(activeFilterLists) > 0 ? [join(activeFilterLists, ", ")] : []),
+                  " · "
+                )
+                style: small
+                color: muted
+                weight: 1
+                maxLines: 1
+              }
+              Button { text: "сбросить"; color: muted; onTap: { filterAccs = []; filterLists = [] } }
+            }
+          }
           for l in lines {
             if l.h {
               Text { text: l.label; style: title; fontSize: 18; color: l.d == dayKeys[0] ? accent : foreground; padding: [0, 10, 0, 0] }
@@ -585,38 +628,80 @@ widget "google calendar" {
               Text { text: tasksErr; style: small; color: startsWith(tasksErr, "offline") ? yellow : red }
             }
             Spacer { height: 4 }
+            Row {
+              gap: 6
+              align: center
+              Text { text: "сорт.:"; style: small; color: muted; width: 46 }
+              Button { text: "список"; color: taskSort == "list" ? accent : muted; onTap: taskSort = "list" }
+              if multiTaskAcc {
+                Button { text: "аккаунт"; color: taskSort == "account" ? accent : muted; onTap: taskSort = "account" }
+              }
+              Button { text: "срок"; color: taskSort == "due" ? accent : muted; onTap: taskSort = "due" }
+            }
+            if multiTaskAcc {
+              Flow {
+                gap: 6
+                Button { text: "все акк."; color: len(activeFilterAccs) == 0 ? accent : muted; onTap: filterAccs = [] }
+                for a in taskAccounts {
+                  let atint = get(palette, (a.color ?? 5) % len(palette), cyan)
+                  Button {
+                    text: a.name
+                    color: contains(activeFilterAccs, a.name) ? atint : muted
+                    onTap: filterAccs = contains(activeFilterAccs, a.name) ? activeFilterAccs.filter(x => x != a.name) : activeFilterAccs + [a.name]
+                  }
+                }
+              }
+            }
+            if len(taskLists) > 1 || len(activeFilterLists) > 0 {
+              Flow {
+                gap: 6
+                Button { text: "все списки"; color: len(activeFilterLists) == 0 ? accent : muted; onTap: filterLists = [] }
+                for lst in taskLists {
+                  Button {
+                    text: lst
+                    color: contains(activeFilterLists, lst) ? accent : muted
+                    onTap: filterLists = contains(activeFilterLists, lst) ? activeFilterLists.filter(x => x != lst) : activeFilterLists + [lst]
+                  }
+                }
+              }
+            }
             if len(allTasks) == 0 {
               Text { text: "Открытых задач нет."; style: body; color: muted }
             }
-            for t in allTasks {
-              let ttint = get(palette, (t.color ?? 5) % len(palette), cyan)
-              Row {
-                gap: 10
-                align: center
-                padding: [10, 8]
-                border: 1
-                borderColor: alpha(ttint, 0.45)
-                background: alpha(ttint, t.overdue ? 0.14 : 0.06)
-                Button {
-                  text: "☐"
-                  color: ttint
-                  onTap: {
-                    hiddenTasks = hiddenTasks + ["${t.account ?? ""}|${t.listId}|${t.id}"]
-                    doneAccount = t.account ?? ""
-                    doneListId = t.listId
-                    doneTaskId = t.id
-                    doneN = doneN + 1
+            for item in taskLines {
+              if item.h {
+                Text { text: item.label; style: label; color: item.tint; padding: [0, 8, 0, 0]; maxLines: 1 }
+              } else {
+                let t = item.t
+                let ttint = get(palette, (t.color ?? 5) % len(palette), cyan)
+                Row {
+                  gap: 10
+                  align: center
+                  padding: [10, 8]
+                  border: 1
+                  borderColor: alpha(ttint, 0.45)
+                  background: alpha(ttint, t.overdue ? 0.14 : 0.06)
+                  Button {
+                    text: "☐"
+                    color: ttint
+                    onTap: {
+                      hiddenTasks = hiddenTasks + ["${t.account ?? ""}|${t.listId}|${t.id}"]
+                      doneAccount = t.account ?? ""
+                      doneListId = t.listId
+                      doneTaskId = t.id
+                      doneN = doneN + 1
+                    }
                   }
-                }
-                Column {
-                  gap: 1
-                  weight: 1
-                  Text { text: t.title; style: body; color: foreground; maxLines: 2 }
-                  Text {
-                    text: (multiTaskAcc && (t.account ?? "") != "" ? "${t.account} · ${t.list}" : t.list) + (t.due != "" ? " · ${t.overdue ? "проср. " : ""}${t.due}" : " · без даты")
-                    style: small
-                    color: t.overdue ? red : muted
-                    maxLines: 1
+                  Column {
+                    gap: 1
+                    weight: 1
+                    Text { text: t.title; style: body; color: foreground; maxLines: 2 }
+                    Text {
+                      text: (multiTaskAcc && (t.account ?? "") != "" ? "${t.account} · ${t.list}" : t.list) + (t.due != "" ? " · ${t.overdue ? "проср. " : ""}${t.due}" : " · без даты")
+                      style: small
+                      color: t.overdue ? red : muted
+                      maxLines: 1
+                    }
                   }
                 }
               }
