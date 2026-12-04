@@ -128,7 +128,7 @@ def http_json(url, method="GET", headers=None, body=None, form=None, timeout=20)
         raise RuntimeError(f"HTTP {e.code}: {err_body[:160] or e.reason}") from e
 
 
-def get_access_token(accounts, acc):
+def get_access_token(accounts, acc, timeout=20):
     if acc.get("access_token") and acc.get("expires_at", 0) > time.time() + 60:
         return acc["access_token"]
     refresh_token = acc.get("refresh_token")
@@ -147,6 +147,7 @@ def get_access_token(accounts, acc):
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         },
+        timeout=timeout,
     )
     acc["access_token"] = res["access_token"]
     acc["expires_at"] = time.time() + int(res.get("expires_in", 3600))
@@ -156,11 +157,11 @@ def get_access_token(accounts, acc):
     return acc["access_token"]
 
 
-def api_get(token, path, params=None):
+def api_get(token, path, params=None, timeout=20):
     url = TASKS_API + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    return http_json(url, headers={"Authorization": f"Bearer {token}"})
+    return http_json(url, headers={"Authorization": f"Bearer {token}"}, timeout=timeout)
 
 
 def api_req(token, method, path, body=None):
@@ -365,6 +366,9 @@ def cmd_list(args):
     all_tasks = []
     acc_summaries = []
     any_err = ""
+    any_fresh = False
+    offline_msg = ""
+    deadline = time.monotonic() + 20.0
 
     for acc in accounts:
         name = acc.get("name", "аккаунт")
@@ -372,13 +376,22 @@ def cmd_list(args):
         acc_tasks = []
         acc_err = ""
         try:
-            token = get_access_token(accounts, acc)
-            lists_resp = api_get(token, "/users/@me/lists", {"maxResults": 100})
+            if offline_msg:
+                raise urllib.error.URLError(offline_msg)
+            rem = deadline - time.monotonic()
+            if rem <= 1.0:
+                raise TimeoutError("request budget exceeded")
+            req_timeout = min(8.0, rem)
+            token = get_access_token(accounts, acc, timeout=req_timeout)
+            lists_resp = api_get(token, "/users/@me/lists", {"maxResults": 100}, timeout=req_timeout)
             for l in lists_resp.get("items", []):
                 list_id = l["id"]
                 list_title = l.get("title", "Задачи")
                 page_token = None
                 while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 1.0:
+                        raise TimeoutError("request budget exceeded")
                     params = {
                         "showCompleted": "false",
                         "showHidden": "false",
@@ -386,7 +399,12 @@ def cmd_list(args):
                     }
                     if page_token:
                         params["pageToken"] = page_token
-                    resp = api_get(token, f"/lists/{urllib.parse.quote(list_id)}/tasks", params)
+                    resp = api_get(
+                        token,
+                        f"/lists/{urllib.parse.quote(list_id)}/tasks",
+                        params,
+                        timeout=min(8.0, rem),
+                    )
                     for item in resp.get("items", []):
                         if item.get("status") == "completed" or item.get("deleted") or item.get("hidden"):
                             continue
@@ -411,8 +429,11 @@ def cmd_list(args):
                     page_token = resp.get("nextPageToken")
                     if not page_token:
                         break
+            any_fresh = True
         except Exception as e:
             msg = str(e)[:100]
+            if not offline_msg and isinstance(e, (urllib.error.URLError, TimeoutError, OSError)) and not isinstance(e, urllib.error.HTTPError):
+                offline_msg = msg
             cached_for_acc = [
                 dict(t, color=color, overdue=bool(t.get("due") and t["due"] < today_iso))
                 for t in prev_tasks
@@ -431,11 +452,14 @@ def cmd_list(args):
 
     all_tasks.sort(key=lambda t: (0 if t["due"] else 1, t["due"] or "9999-99-99", t["title"].lower()))
     out = {"configured": True, "error": any_err, "accounts": acc_summaries, "tasks": all_tasks}
-    try:
-        with open(CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(out, f, ensure_ascii=False)
-    except Exception:
-        pass
+    if any_fresh:
+        try:
+            tmp = CACHE_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(out, f, ensure_ascii=False)
+            os.replace(tmp, CACHE_PATH)
+        except Exception:
+            pass
     print(json.dumps(out, ensure_ascii=False))
     return 0
 

@@ -37,6 +37,7 @@ widget "google calendar" {
   state accColor = 0
   state accN = 0
   state accOut = ""
+  state lastTasks = null
 
   source now = clock every 1m
 
@@ -129,12 +130,12 @@ widget "google calendar" {
     '
   """ + " ${int(days)} ${sh(urlList)}") every 15m json timeout 60s status
 
-  source tasks = cmd("python3 /root/.config/owl-gtasks/gtasks.py list") every 5m json timeout 30s status
+  source tasks = cmd("python3 /root/.config/owl-gtasks/gtasks.py list") every 5m json timeout 45s status
 
   let data = ev.ok ? ev.out : null
-  let tdata = tasks != null && tasks.ok ? tasks.out : null
+  let tdata = tasks != null && tasks.ok ? tasks.out : lastTasks
   let tasksConfigured = tdata != null && (tdata.configured ?? false)
-  let tasksErr = tdata != null ? (tdata.error ?? "") : (tasks != null && !tasks.ok ? (tasks.err ?? "tasks error") : "")
+  let tasksErr = tasks != null && !tasks.ok ? (tasks.err ?? "tasks error") : (tdata != null ? (tdata.error ?? "") : "")
   let taskAccounts = tasksConfigured ? (tdata.accounts ?? []) : []
   let multiTaskAcc = len(taskAccounts) > 1
   let activeTaskAcc = taskAccount != "" && any(taskAccounts, a => a.name == taskAccount) ? taskAccount : (len(taskAccounts) > 0 ? taskAccounts[0].name : "")
@@ -336,6 +337,10 @@ widget "google calendar" {
   on accOut {
     taskMsg = words(value)[1] == "OK" ? "" : join(drop(words(value), 2), " ")
     refresh()
+  }
+
+  on tasks {
+    lastTasks = tasks != null && tasks.ok ? tasks.out : lastTasks
   }
 
   onTap: screen()
